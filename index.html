@@ -1,0 +1,119 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <meta name="theme-color" content="#0f172a">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <title>Pelotón Voice | Intercomunicador</title>
+  <link rel="manifest" href="manifest.json">
+  <link rel="stylesheet" href="css/styles.css">
+</head>
+<body>
+
+  <!-- PANTALLA 1: ACCESO A LA SALA -->
+  <main id="screen-login" class="screen active">
+    <header class="app-header">
+      <div class="logo-area">
+        <span class="badge-live">INTERCOM</span>
+        <h1>Pelotón Voice</h1>
+      </div>
+      <button id="btn-open-admin" class="icon-btn" aria-label="Panel Administrador">⚙️</button>
+    </header>
+
+    <div class="card">
+      <p class="subtitle">Conecta tus auriculares Bluetooth, entra con la clave del grupo y guarda el móvil en tu maillot.</p>
+      
+      <div class="form-group">
+        <label for="input-name">Tu Nombre o Apodo</label>
+        <input type="text" id="input-name" placeholder="Ej. Gerardo" maxlength="18" autocomplete="off">
+      </div>
+
+      <div class="form-group">
+        <label for="input-pin">Clave de la Salida</label>
+        <input type="password" id="input-pin" placeholder="Clave única del grupo" autocomplete="off">
+      </div>
+
+      <p id="login-error" class="error-msg hidden"></p>
+
+      <button id="btn-join" class="btn-primary">UNIRSE AL GRUPO</button>
+    </div>
+
+    <div class="install-hint">
+      💡 <strong>iPhone:</strong> Pulsa Compartir → <em>"Añadir a pantalla de inicio"</em>.<br>
+      💡 <strong>Android:</strong> Menú (⋮) → <em>"Instalar aplicación"</em>.
+    </div>
+  </main>
+
+  <!-- PANTALLA 2: EN RUTA (INTERCOMUNICADOR ACTIVO) -->
+  <main id="screen-room" class="screen">
+    <header class="room-header">
+      <div class="net-status">
+        <span id="net-dot" class="dot online"></span>
+        <span id="net-text">Señal Conectada</span>
+      </div>
+      <span id="counter-badge" class="counter">1 / 10</span>
+    </header>
+
+    <section class="controls-hero">
+      <button id="btn-mute" class="btn-mic active">
+        <span id="mic-icon" class="mic-emoji">🎙️</span>
+        <span id="mic-label" class="mic-text">MICRÓFONO ACTIVO</span>
+        <span id="mic-sub" class="mic-sub">Toca para silenciar en bajadas</span>
+      </button>
+
+      <div class="vox-bar-container">
+        <div id="vox-level" class="vox-bar"></div>
+      </div>
+    </section>
+
+    <section class="riders-section">
+      <h2>Ciclistas en Ruta</h2>
+      <ul id="riders-list" class="riders-list"></ul>
+    </section>
+
+    <footer class="room-footer">
+      <button id="btn-leave" class="btn-danger">DESCONECTAR Y SALIR</button>
+    </footer>
+  </main>
+
+  <!-- MODAL ADMINISTRADOR -->
+  <div id="modal-admin" class="modal hidden">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h3>Panel de Administrador</h3>
+        <button id="btn-close-admin" class="icon-btn">✕</button>
+      </div>
+      
+      <div id="admin-auth-step">
+        <div class="form-group">
+          <label for="input-master-pass">Contraseña Maestra</label>
+          <input type="password" id="input-master-pass" placeholder="Tu clave de administrador">
+        </div>
+        <button id="btn-verify-admin" class="btn-primary">VERIFICAR</button>
+      </div>
+
+      <div id="admin-edit-step" class="hidden">
+        <p class="subtitle">Clave actual del grupo: <strong id="current-room-pin">---</strong></p>
+        <div class="form-group">
+          <label for="input-new-pin">Nueva Clave para los Ciclistas</label>
+          <input type="text" id="input-new-pin" placeholder="Ej. RUTA2026" maxlength="16">
+        </div>
+        <button id="btn-save-pin" class="btn-primary">GUARDAR NUEVA CLAVE</button>
+      </div>
+
+      <p id="admin-msg" class="info-msg hidden"></p>
+    </div>
+  </div>
+
+  <!-- Firebase SDK (Compat v10 para máxima estabilidad sin bundlers) -->
+  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-database-compat.js"></script>
+
+  <!-- Scripts de la Aplicación -->
+  <script src="js/firebase-config.js"></script>
+  <script src="js/audio-engine.js"></script>
+  <script src="js/app.js"></script>
+</body>
+</html>
