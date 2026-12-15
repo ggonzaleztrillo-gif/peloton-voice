@@ -1,0 +1,20 @@
+name = "peloton-turn-credentials"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+
+[vars]
+# Duración de cada credencial TURN temporal en segundos (43200 = 12 horas)
+TURN_TTL = "43200"
+
+# En producción, puedes restringirlo al dominio de tu app (ej. "https://tu-usuario.github.io")
+ALLOWED_ORIGIN = "*"
+
+# Valida el PIN del grupo contra tu Firebase Realtime Database para evitar abuso público
+FIREBASE_DB_URL = "https://peloton-voice-default-rtdb.firebaseio.com"
+
+# Opcional: si prefieres una clave fija en lugar de leer Firebase, defínela como secret o var:
+# REQUIRED_PIN = "RUTA2026"
+
+# Secretos obligatorios (NO los escribas en este archivo; configúralos por CLI o Dashboard):
+#   npx wrangler secret put TURN_KEY_ID
+#   npx wrangler secret put TURN_KEY_API_TOKEN

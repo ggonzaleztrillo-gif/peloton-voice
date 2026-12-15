@@ -1,10 +1,11 @@
-const CACHE_NAME = 'peloton-voice-v1';
+const CACHE_NAME = 'peloton-voice-v2';
 const ASSETS = [
   './',
   './index.html',
   './manifest.json',
   './css/styles.css',
   './js/firebase-config.js',
+  './js/turn-config.js',
   './js/audio-engine.js',
   './js/app.js'
 ];
@@ -26,7 +27,9 @@ self.addEventListener('activate', (e) => {
 });
 
 self.addEventListener('fetch', (e) => {
-  if (e.request.url.includes('firebase')) return;
+  if (e.request.method !== 'GET' || new URL(e.request.url).origin !== self.location.origin) {
+    return;
+  }
   e.respondWith(
     caches.match(e.request).then((cached) => cached || fetch(e.request))
   );

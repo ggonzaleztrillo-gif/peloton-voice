@@ -38,19 +38,55 @@ const adminMsg = document.getElementById('admin-msg');
 // Estado de Sesión
 const myId = 'rider_' + Math.random().toString(36).substring(2, 9);
 let audioEngine = null;
+let inRoom = false;
+let currentRiderName = '';
+let isFirebaseConnected = false;
 const MAX_RIDERS = 10;
 
 // Cargar nombre guardado previamente
 inputName.value = localStorage.getItem('peloton_rider_name') || '';
 
-// Monitorear estado de conexión a Internet (3G/4G/5G)
-db.ref('.info/connected').on('value', (snap) => {
-  if (snap.val() === true) {
+function updateNetStatusUI() {
+  if (isFirebaseConnected) {
     netDot.className = 'dot online';
-    netText.textContent = 'Señal Conectada';
+    const turnActive = inRoom && audioEngine && audioEngine.hasTurnServer;
+    netText.textContent = turnActive ? 'Señal Conectada · TURN' : 'Señal Conectada';
   } else {
     netDot.className = 'dot reconnecting';
     netText.textContent = 'Reconectando señal...';
+  }
+}
+
+function resetMuteUI() {
+  btnMute.classList.remove('muted');
+  micIcon.textContent = '🎙️';
+  micLabel.textContent = 'MICRÓFONO ACTIVO';
+  micSub.textContent = 'Toca para silenciar en bajadas';
+}
+
+async function registerPresence(isInitial) {
+  if (!currentRiderName) return;
+  const myRef = db.ref(`riders/${myId}`);
+  const mySigRef = db.ref(`signaling/${myId}`);
+
+  await myRef.onDisconnect().remove();
+  await mySigRef.onDisconnect().remove();
+
+  await myRef.set({
+    name: currentRiderName,
+    speaking: audioEngine ? audioEngine.isSpeaking : false,
+    joinedAt: firebase.database.ServerValue.TIMESTAMP
+  });
+}
+
+// Monitorear estado de conexión a Internet (3G/4G/5G)
+db.ref('.info/connected').on('value', (snap) => {
+  isFirebaseConnected = snap.val() === true;
+  updateNetStatusUI();
+
+  if (isFirebaseConnected && inRoom && audioEngine) {
+    registerPresence(false).catch(() => {});
+    audioEngine.handleNetworkOnline();
   }
 });
 
@@ -69,9 +105,13 @@ btnJoin.addEventListener('click', async () => {
   btnJoin.textContent = 'CONECTANDO...';
 
   try {
-    // 1. Verificar Clave Única en Firebase
-    const pinSnap = await db.ref('config/room_pin').once('value');
+    // 1. Verificar Clave Única y endpoint TURN opcional en Firebase
+    const [pinSnap, turnSnap] = await Promise.all([
+      db.ref('config/room_pin').once('value'),
+      db.ref('config/turn_endpoint').once('value').catch(() => null)
+    ]);
     const validPin = pinSnap.val() || '1234'; // Clave inicial por defecto
+    const remoteTurnEndpoint = turnSnap && typeof turnSnap.val === 'function' ? turnSnap.val() : null;
 
     if (pin !== String(validPin)) {
       showError('Clave incorrecta. Pídela al administrador.');
@@ -82,49 +122,66 @@ btnJoin.addEventListener('click', async () => {
     // 2. Verificar límite de 10 ciclistas
     const ridersSnap = await db.ref('riders').once('value');
     const currentRiders = ridersSnap.val() || {};
-    if (Object.keys(currentRiders).length >= MAX_RIDERS) {
+    const activeCount = Object.keys(currentRiders).filter((id) => id !== myId).length;
+    if (activeCount >= MAX_RIDERS) {
       showError('El grupo está lleno (máximo 10 ciclistas).');
       resetJoinBtn();
       return;
     }
 
-    // 3. Inicializar Audio y Micrófono Bluetooth
+    // 3. Inicializar Audio, Micrófono Bluetooth y credenciales Cloudflare TURN
     audioEngine = new PelotonAudioEngine(
       db,
       myId,
-      (speaking) => db.ref(`riders/${myId}/speaking`).set(speaking),
-      (level) => { voxLevel.style.width = level + '%'; }
+      (speaking) => {
+        if (inRoom) {
+          db.ref(`riders/${myId}/speaking`).set(speaking).catch(() => {});
+        }
+      },
+      (level) => {
+        voxLevel.style.width = level + '%';
+      }
     );
-    await audioEngine.init();
+    await audioEngine.init({ roomPin: pin, remoteTurnEndpoint });
 
     // 4. Registrar presencia con desconexión automática si pierde internet
+    currentRiderName = name;
     localStorage.setItem('peloton_rider_name', name);
-    const myRef = db.ref(`riders/${myId}`);
-    await myRef.set({
-      name: name,
-      speaking: false,
-      joinedAt: firebase.database.ServerValue.TIMESTAMP
-    });
-    myRef.onDisconnect().remove();
-    db.ref(`signaling/${myId}`).onDisconnect().remove();
+    inRoom = true;
+    await registerPresence(true);
 
-    // 5. Escuchar lista de ciclistas en tiempo real
+    // 5. Resetear UI y escuchar lista de ciclistas en tiempo real
+    resetMuteUI();
+    updateNetStatusUI();
     listenRiders();
 
     // Cambiar pantalla
     screenLogin.classList.remove('active');
     screenRoom.classList.add('active');
   } catch (err) {
-    showError('Debes permitir el acceso al micrófono para hablar.');
+    inRoom = false;
+    currentRiderName = '';
+    if (audioEngine) {
+      audioEngine.destroy();
+      audioEngine = null;
+    }
+
+    if (err && (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError' || err.name === 'NotFoundError')) {
+      showError('Debes permitir el acceso al micrófono para hablar.');
+    } else {
+      showError('No se pudo conectar al audio o a la sala. Verifica tu conexión.');
+    }
   } finally {
     resetJoinBtn();
   }
 });
 
 function listenRiders() {
+  db.ref('riders').off();
   db.ref('riders').on('value', (snapshot) => {
     const riders = snapshot.val() || {};
-    const ids = Object.keys(riders);
+    const ids = Object.keys(riders).filter((id) => riders[id] && riders[id].name);
+
     counterBadge.textContent = `${ids.length} / ${MAX_RIDERS}`;
     ridersList.innerHTML = '';
 
@@ -132,17 +189,22 @@ function listenRiders() {
       const rider = riders[id];
       const li = document.createElement('li');
       li.className = 'rider-item' + (rider.speaking ? ' speaking' : '');
-      li.innerHTML = `
-        <span>🚴 ${rider.name} ${id === myId ? '(Tú)' : ''}</span>
-        <span>${rider.speaking ? '🔊 Hablando' : '🎧'}</span>
-      `;
-      ridersList.appendChild(li);
 
-      // Conectar WebRTC con compañeros nuevos (el de ID menor inicia la llamada para evitar duplicados)
-      if (id !== myId && audioEngine && myId < id) {
-        audioEngine.connectToPeer(id, true);
-      }
+      const nameSpan = document.createElement('span');
+      nameSpan.textContent = `🚴 ${rider.name}${id === myId ? ' (Tú)' : ''}`;
+
+      const statusSpan = document.createElement('span');
+      statusSpan.textContent = rider.speaking ? '🔊 Hablando' : '🎧';
+
+      li.appendChild(nameSpan);
+      li.appendChild(statusSpan);
+      ridersList.appendChild(li);
     });
+
+    // Sincronizar conexiones WebRTC activas y cerrar las de quienes salieron
+    if (audioEngine) {
+      audioEngine.syncPeers(ids);
+    }
   });
 }
 
@@ -156,21 +218,36 @@ btnMute.addEventListener('click', () => {
     micLabel.textContent = 'MICRÓFONO SILENCIADO';
     micSub.textContent = 'Sigues escuchando al pelotón';
   } else {
-    btnMute.classList.remove('muted');
-    micIcon.textContent = '🎙️';
-    micLabel.textContent = 'MICRÓFONO ACTIVO';
-    micSub.textContent = 'Toca para silenciar en bajadas';
+    resetMuteUI();
   }
 });
 
 // DESCONECTAR Y SALIR
 btnLeave.addEventListener('click', async () => {
+  inRoom = false;
+  currentRiderName = '';
+
+  db.ref('riders').off();
+
   if (audioEngine) {
     audioEngine.destroy();
     audioEngine = null;
   }
-  db.ref('riders').off();
-  await db.ref(`riders/${myId}`).remove();
+
+  try {
+    await db.ref(`riders/${myId}`).onDisconnect().cancel();
+    await db.ref(`signaling/${myId}`).onDisconnect().cancel();
+  } catch (e) {}
+
+  try {
+    await db.ref(`riders/${myId}`).remove();
+  } catch (e) {}
+
+  voxLevel.style.width = '0%';
+  ridersList.innerHTML = '';
+  resetMuteUI();
+  updateNetStatusUI();
+
   screenRoom.classList.remove('active');
   screenLogin.classList.add('active');
 });
