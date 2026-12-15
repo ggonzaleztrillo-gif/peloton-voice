@@ -16,7 +16,7 @@
   <main id="screen-login" class="screen active">
     <header class="app-header">
       <div class="logo-area">
-        <span class="badge-live">INTERCOM</span>
+        <span class="badge-live">INTERCOM v2.1</span>
         <h1>Pelotón Voice</h1>
       </div>
       <button id="btn-open-admin" class="icon-btn" aria-label="Panel Administrador">⚙️</button>
@@ -56,6 +56,10 @@
       <span id="counter-badge" class="counter">1 / 10</span>
     </header>
 
+    <button id="btn-unlock-audio" class="btn-audio-alert hidden" type="button">
+      🔊 Toca aquí para activar el sonido del altavoz / Bluetooth
+    </button>
+
     <section class="controls-hero">
       <button id="btn-mute" class="btn-mic active">
         <span id="mic-icon" class="mic-emoji">🎙️</span>
@@ -65,6 +69,13 @@
 
       <div class="vox-bar-container">
         <div id="vox-level" class="vox-bar"></div>
+      </div>
+
+      <div class="audio-tools">
+        <button id="btn-vad-mode" class="btn-tool" type="button">
+          🌬️ Filtro viento: Auto
+        </button>
+        <select id="select-mic" class="select-tool hidden" aria-label="Seleccionar micrófono"></select>
       </div>
     </section>
 
@@ -106,6 +117,8 @@
       <p id="admin-msg" class="info-msg hidden"></p>
     </div>
   </div>
+
+  <div id="remote-audio-container" class="sr-only-audio" aria-hidden="true"></div>
 
   <!-- Firebase SDK (Compat v10 para máxima estabilidad sin bundlers) -->
   <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>

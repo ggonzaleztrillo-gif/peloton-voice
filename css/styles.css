@@ -295,6 +295,87 @@ input:focus {
 .error-msg { color: var(--red); font-size: 0.9rem; margin-bottom: 12px; font-weight: 600; }
 .info-msg { color: var(--green); font-size: 0.9rem; margin-top: 12px; font-weight: 600; }
 
+.btn-audio-alert {
+  width: 100%;
+  padding: 14px 16px;
+  margin-bottom: 16px;
+  border-radius: 14px;
+  border: 2px solid var(--amber);
+  background: rgba(245, 158, 11, 0.16);
+  color: var(--text);
+  font-size: 0.95rem;
+  font-weight: 700;
+  text-align: center;
+  cursor: pointer;
+}
+
+.audio-tools {
+  display: flex;
+  gap: 8px;
+  margin-top: 12px;
+  flex-wrap: wrap;
+}
+
+.btn-tool {
+  flex: 1;
+  min-width: 150px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--text);
+  font-size: 0.85rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.btn-tool.active {
+  border-color: var(--green);
+  background: rgba(16, 185, 129, 0.14);
+}
+
+.select-tool {
+  flex: 1;
+  min-width: 150px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--text);
+  font-size: 0.85rem;
+  font-weight: 600;
+  outline: none;
+}
+
+.select-tool:focus {
+  border-color: var(--green);
+}
+
+.rider-info {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.rider-substatus {
+  font-size: 0.78rem;
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.rider-substatus.ok { color: var(--green); }
+.rider-substatus.warn { color: var(--amber); }
+.rider-substatus.err { color: var(--red); }
+
+.sr-only-audio {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  opacity: 0;
+  pointer-events: none;
+}
+
 @keyframes pulse {
   0%, 100% { opacity: 1; }
   50% { opacity: 0.3; }

@@ -1,10 +1,43 @@
 class PelotonAudioEngine {
+  static _sharedAudioCtx = null;
+
+  static unlockAudio() {
+    try {
+      const AudioCtx = (typeof window !== 'undefined' && (window.AudioContext || window.webkitAudioContext))
+        || (typeof AudioContext !== 'undefined' ? AudioContext : null);
+      if (!AudioCtx) return;
+
+      if (!PelotonAudioEngine._sharedAudioCtx || PelotonAudioEngine._sharedAudioCtx.state === 'closed') {
+        PelotonAudioEngine._sharedAudioCtx = new AudioCtx();
+      }
+      const ctx = PelotonAudioEngine._sharedAudioCtx;
+      if (typeof ctx.resume === 'function') {
+        ctx.resume().catch(() => {});
+      }
+      if (typeof ctx.createBuffer === 'function' && typeof ctx.createBufferSource === 'function') {
+        const buffer = ctx.createBuffer(1, 1, 22050);
+        const source = ctx.createBufferSource();
+        source.buffer = buffer;
+        source.connect(ctx.destination);
+        if (typeof source.start === 'function') {
+          source.start(0);
+        }
+      }
+    } catch (e) {}
+  }
+
   constructor(db, myId, onSpeakingChange, onLevelUpdate, turnConfig) {
     this.db = db;
     this.myId = myId;
     this.onSpeakingChange = onSpeakingChange;
     this.onLevelUpdate = onLevelUpdate;
     this.turnConfig = turnConfig || (typeof CLOUDFLARE_TURN_CONFIG !== 'undefined' ? CLOUDFLARE_TURN_CONFIG : {});
+
+    this.onPeerStatusChange = null;
+    this.onAudioBlocked = null;
+    this.audioContainer = (typeof document !== 'undefined' && typeof document.getElementById === 'function')
+      ? (document.getElementById('remote-audio-container') || document.body || null)
+      : null;
 
     this.localStream = null;
     this.peers = {}; // { peerId: RTCPeerConnection }
@@ -16,6 +49,10 @@ class PelotonAudioEngine {
     this.connectingPeers = {}; // { peerId: boolean }
     this.subscribedSenders = {}; // { senderId: { offerRef, offerCb, answerRef, answerCb, candidatesRef, candidatesCb, reconnectRef, reconnectCb } }
 
+    this.peerStatuses = {}; // { peerId: 'connecting' | 'connected' | 'relay' | 'reconnecting' | 'blocked_retrying' }
+    this.peerFailCounts = {}; // { peerId: number }
+    this.blockedAudioPeers = new Set();
+
     this.reconnectTimers = {};
     this.disconnectGraceTimers = {};
     this.handshakeTimers = {};
@@ -26,8 +63,15 @@ class PelotonAudioEngine {
 
     this.isMuted = false;
     this.isSpeaking = false;
+    this.alwaysOpen = false;
+    this.audioBlocked = false;
+
     this.audioContext = null;
     this.keepAliveOscillator = null;
+    this.vadSourceNode = null;
+    this.vadFilterIn = null;
+    this.vadAnalyser = null;
+    this._vadCheckFn = null;
     this.wakeLock = null;
     this.vadRafId = null;
     this.silenceTimer = null;
@@ -67,6 +111,19 @@ class PelotonAudioEngine {
     } else if (options && typeof options === 'object') {
       this.roomPin = options.roomPin || null;
       this.remoteTurnEndpoint = options.remoteTurnEndpoint || null;
+      if (typeof options.onPeerStatusChange === 'function') {
+        this.onPeerStatusChange = options.onPeerStatusChange;
+      }
+      if (typeof options.onAudioBlocked === 'function') {
+        this.onAudioBlocked = options.onAudioBlocked;
+      }
+      if (options.audioContainer) {
+        this.audioContainer = options.audioContainer;
+      }
+    }
+
+    if (!this.audioContainer && typeof document !== 'undefined' && typeof document.getElementById === 'function') {
+      this.audioContainer = document.getElementById('remote-audio-container') || document.body || null;
     }
 
     // 1. Capturar micrófono con filtros anti-viento y bajo consumo de datos
@@ -94,10 +151,10 @@ class PelotonAudioEngine {
     }
     this.setupTurnRefresh();
 
-    // 3. Activar detección de voz (VAD) para ahorrar batería/datos en 3G y filtrar viento
+    // 3. Activar detección de voz (VAD en banda vocal Bluetooth)
     this.setupVAD();
 
-    // 4. Mantener audio activo en segundo plano (Crucial para iPhone en el bolsillo)
+    // 4. Mantener audio activo en segundo plano (Crucial para iPhone/Android en el bolsillo)
     await this.enableBackgroundSurvival();
 
     // 5. Escuchar señalización WebRTC en Firebase
@@ -210,65 +267,277 @@ class PelotonAudioEngine {
     }, intervalMs);
   }
 
+  attachStreamToVAD(stream) {
+    if (!this.audioContext || !this.vadFilterIn || !stream) return;
+    if (this.vadSourceNode) {
+      try {
+        this.vadSourceNode.disconnect();
+      } catch (e) {}
+      this.vadSourceNode = null;
+    }
+    try {
+      const source = this.audioContext.createMediaStreamSource(stream);
+      source.connect(this.vadFilterIn);
+      this.vadSourceNode = source;
+    } catch (e) {}
+  }
+
   setupVAD() {
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    const AudioCtx = (typeof window !== 'undefined' && (window.AudioContext || window.webkitAudioContext))
+      || (typeof AudioContext !== 'undefined' ? AudioContext : null);
     if (!AudioCtx || !this.localStream) return;
 
-    this.audioContext = new AudioCtx();
-    if (this.audioContext.state === 'suspended') {
+    if (PelotonAudioEngine._sharedAudioCtx && PelotonAudioEngine._sharedAudioCtx.state !== 'closed') {
+      this.audioContext = PelotonAudioEngine._sharedAudioCtx;
+      PelotonAudioEngine._sharedAudioCtx = null;
+    } else {
+      this.audioContext = new AudioCtx();
+    }
+
+    if (this.audioContext.state === 'suspended' && typeof this.audioContext.resume === 'function') {
       this.audioContext.resume().catch(() => {});
     }
 
-    const source = this.audioContext.createMediaStreamSource(this.localStream);
     const analyser = this.audioContext.createAnalyser();
-    analyser.fftSize = 256;
-    source.connect(analyser);
+    analyser.fftSize = 512;
+    this.vadAnalyser = analyser;
 
-    const dataArray = new Uint8Array(analyser.frequencyBinCount);
-    const track = this.localStream.getAudioTracks()[0];
+    if (typeof this.audioContext.createBiquadFilter === 'function' && typeof this.audioContext.createGain === 'function') {
+      const highpass = this.audioContext.createBiquadFilter();
+      highpass.type = 'highpass';
+      highpass.frequency.value = 220;
+
+      const lowpass = this.audioContext.createBiquadFilter();
+      lowpass.type = 'lowpass';
+      lowpass.frequency.value = 3600;
+
+      const zeroGain = this.audioContext.createGain();
+      zeroGain.gain.value = 0;
+
+      highpass.connect(lowpass);
+      lowpass.connect(analyser);
+      analyser.connect(zeroGain);
+      zeroGain.connect(this.audioContext.destination);
+
+      this.vadFilterIn = highpass;
+    } else {
+      this.vadFilterIn = analyser;
+      if (typeof this.audioContext.createGain === 'function') {
+        const zeroGain = this.audioContext.createGain();
+        zeroGain.gain.value = 0;
+        analyser.connect(zeroGain);
+        zeroGain.connect(this.audioContext.destination);
+      }
+    }
+
+    this.attachStreamToVAD(this.localStream);
+
+    const sampleCount = analyser.fftSize || 512;
+    const floatBuffer = (typeof Float32Array !== 'undefined' && typeof analyser.getFloatTimeDomainData === 'function')
+      ? new Float32Array(sampleCount)
+      : null;
+    const byteBuffer = new Uint8Array(sampleCount);
 
     const checkVolume = () => {
       if (this.destroyed || !this.localStream) return;
 
-      analyser.getByteFrequencyData(dataArray);
-      let sum = 0;
-      for (let i = 0; i < dataArray.length; i++) sum += dataArray[i];
-      const avg = sum / dataArray.length;
+      const track = this.localStream.getAudioTracks()[0] || null;
+      let rms = 0;
 
-      // Actualizar barra visual
-      const level = Math.min(100, Math.round((avg / 65) * 100));
+      if (floatBuffer && typeof analyser.getFloatTimeDomainData === 'function') {
+        analyser.getFloatTimeDomainData(floatBuffer);
+        let sumSq = 0;
+        for (let i = 0; i < floatBuffer.length; i++) {
+          const sample = floatBuffer[i];
+          sumSq += sample * sample;
+        }
+        rms = Math.sqrt(sumSq / (floatBuffer.length || 1));
+      } else if (typeof analyser.getByteTimeDomainData === 'function') {
+        analyser.getByteTimeDomainData(byteBuffer);
+        let sumSq = 0;
+        for (let i = 0; i < byteBuffer.length; i++) {
+          const sample = (byteBuffer[i] - 128) / 128;
+          sumSq += sample * sample;
+        }
+        rms = Math.sqrt(sumSq / (byteBuffer.length || 1));
+      }
+
+      // Actualizar barra visual (calibrado para micrófonos Bluetooth HFP y móviles)
+      const level = Math.min(100, Math.round((rms / 0.14) * 100));
       if (this.onLevelUpdate) this.onLevelUpdate(this.isMuted ? 0 : level);
 
-      // Umbral de voz (evita transmitir ruido suave de viento)
-      const threshold = 18;
-      if (!this.isMuted && avg > threshold) {
+      // Umbral RMS con histéresis para banda vocal Bluetooth
+      const onsetThreshold = 0.012;
+      const sustainThreshold = 0.008;
+      const activeThreshold = this.isSpeaking ? sustainThreshold : onsetThreshold;
+
+      if (!this.isMuted && rms > activeThreshold) {
         if (this.silenceTimer) {
           clearTimeout(this.silenceTimer);
           this.silenceTimer = null;
         }
         if (!this.isSpeaking) {
           this.isSpeaking = true;
-          if (track) track.enabled = true;
           if (this.onSpeakingChange) this.onSpeakingChange(true);
         }
+        if (track) track.enabled = true;
       } else if (this.isSpeaking) {
+        if (track) track.enabled = !this.isMuted;
         if (!this.silenceTimer) {
           this.silenceTimer = setTimeout(() => {
             this.silenceTimer = null;
             if (this.destroyed) return;
             this.isSpeaking = false;
-            if (track) track.enabled = false;
+            if (track) track.enabled = this.isMuted ? false : this.alwaysOpen;
             if (this.onSpeakingChange) this.onSpeakingChange(false);
-          }, 700); // Mantiene 0.7s extra para no cortar finales de frase
+          }, 800); // Mantiene 0.8s extra para no cortar finales de frase
         }
       } else {
-        if (track) track.enabled = false;
+        if (track) track.enabled = this.isMuted ? false : this.alwaysOpen;
       }
 
       this.vadRafId = requestAnimationFrame(checkVolume);
     };
 
+    this._vadCheckFn = checkVolume;
     checkVolume();
+  }
+
+  setAlwaysOpen(enabled) {
+    this.alwaysOpen = Boolean(enabled);
+    const track = this.localStream ? this.localStream.getAudioTracks()[0] : null;
+    if (track) {
+      track.enabled = this.isMuted ? false : (this.alwaysOpen ? true : this.isSpeaking);
+    }
+    return this.alwaysOpen;
+  }
+
+  toggleAlwaysOpen() {
+    return this.setAlwaysOpen(!this.alwaysOpen);
+  }
+
+  async listAudioInputs() {
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices || typeof navigator.mediaDevices.enumerateDevices !== 'function') {
+      return [];
+    }
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      return (devices || []).filter((d) => d && d.kind === 'audioinput');
+    } catch (e) {
+      return [];
+    }
+  }
+
+  getActiveDeviceId() {
+    const track = this.localStream ? this.localStream.getAudioTracks()[0] : null;
+    if (track && typeof track.getSettings === 'function') {
+      const settings = track.getSettings();
+      return (settings && settings.deviceId) || '';
+    }
+    return '';
+  }
+
+  async switchMicrophone(deviceId) {
+    if (this.destroyed || typeof navigator === 'undefined' || !navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+      return null;
+    }
+
+    const audioConstraints = {
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true,
+      channelCount: 1
+    };
+    if (deviceId) {
+      audioConstraints.deviceId = { exact: deviceId };
+    }
+
+    const newStream = await navigator.mediaDevices.getUserMedia({
+      audio: audioConstraints,
+      video: false
+    });
+
+    if (this.destroyed) {
+      newStream.getTracks().forEach((t) => t.stop());
+      return null;
+    }
+
+    const newTrack = newStream.getAudioTracks()[0] || null;
+    if (newTrack) {
+      newTrack.enabled = this.isMuted ? false : (this.alwaysOpen ? true : this.isSpeaking);
+    }
+
+    const replaceTasks = [];
+    Object.values(this.peers).forEach((pc) => {
+      if (pc && typeof pc.getSenders === 'function' && newTrack) {
+        pc.getSenders().forEach((sender) => {
+          if (sender.track && sender.track.kind === 'audio' && typeof sender.replaceTrack === 'function') {
+            replaceTasks.push(sender.replaceTrack(newTrack).catch(() => {}));
+          }
+        });
+      }
+    });
+    await Promise.all(replaceTasks);
+
+    const oldStream = this.localStream;
+    this.localStream = newStream;
+    this.attachStreamToVAD(newStream);
+
+    if (oldStream) {
+      oldStream.getTracks().forEach((t) => {
+        try {
+          t.stop();
+        } catch (e) {}
+      });
+    }
+
+    return newTrack;
+  }
+
+  setAudioBlocked(blocked) {
+    const next = Boolean(blocked);
+    if (this.audioBlocked !== next) {
+      this.audioBlocked = next;
+      if (typeof this.onAudioBlocked === 'function') {
+        this.onAudioBlocked(next);
+      }
+    }
+  }
+
+  async tryPlayAudio(peerId, audio) {
+    if (!audio || typeof audio.play !== 'function') return true;
+    try {
+      await audio.play();
+      this.blockedAudioPeers.delete(peerId);
+      if (this.blockedAudioPeers.size === 0) {
+        this.setAudioBlocked(false);
+      }
+      return true;
+    } catch (e) {
+      this.blockedAudioPeers.add(peerId);
+      this.setAudioBlocked(true);
+      return false;
+    }
+  }
+
+  async resumeAllAudio() {
+    if (this.audioContext && this.audioContext.state === 'suspended' && typeof this.audioContext.resume === 'function') {
+      try {
+        await this.audioContext.resume();
+      } catch (e) {}
+    }
+
+    const entries = Object.entries(this.audioElements);
+    if (entries.length === 0) {
+      this.blockedAudioPeers.clear();
+      this.setAudioBlocked(false);
+      return true;
+    }
+
+    const results = await Promise.all(
+      entries.map(([peerId, audio]) => this.tryPlayAudio(peerId, audio))
+    );
+    return results.every(Boolean);
   }
 
   async enableBackgroundSurvival() {
@@ -345,6 +614,8 @@ class PelotonAudioEngine {
       if (track) track.enabled = false;
       this.isSpeaking = false;
       if (this.onSpeakingChange) this.onSpeakingChange(false);
+    } else if (track) {
+      track.enabled = this.alwaysOpen ? true : this.isSpeaking;
     }
     return this.isMuted;
   }
@@ -353,12 +624,26 @@ class PelotonAudioEngine {
     if (!sdp || typeof sdp !== 'string') return sdp;
     return sdp.replace(
       /useinbandfec=1/g,
-      'useinbandfec=1; usedtx=1; maxaveragebitrate=20000'
+      'useinbandfec=1;maxaveragebitrate=24000'
     );
   }
 
   generateSessionId() {
     return Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8);
+  }
+
+  setPeerStatus(peerId, status) {
+    if (!peerId) return;
+    if (this.peerStatuses[peerId] !== status) {
+      this.peerStatuses[peerId] = status;
+      if (typeof this.onPeerStatusChange === 'function') {
+        this.onPeerStatusChange(peerId, status);
+      }
+    }
+  }
+
+  getPeerStatus(peerId) {
+    return this.peerStatuses[peerId] || 'connecting';
   }
 
   clearPeerTimers(peerId) {
@@ -417,26 +702,48 @@ class PelotonAudioEngine {
       this.localStream.getTracks().forEach((track) => pc.addTrack(track, this.localStream));
     }
 
-    // Recibir audio del compañero y enviarlo a los auriculares Bluetooth
+    // Recibir audio del compañero y enviarlo al DOM + auriculares Bluetooth
     pc.ontrack = (event) => {
       if (this.destroyed || this.peers[peerId] !== pc || this.peerSessions[peerId] !== sessionId) {
         return;
       }
       let audio = this.audioElements[peerId];
       if (!audio) {
-        audio = new Audio();
+        if (typeof document !== 'undefined' && typeof document.createElement === 'function') {
+          audio = document.createElement('audio');
+          if (typeof audio.setAttribute === 'function') {
+            audio.setAttribute('playsinline', '');
+          }
+          const container = this.audioContainer
+            || (typeof document.getElementById === 'function' ? document.getElementById('remote-audio-container') : null)
+            || document.body;
+          if (container && typeof container.appendChild === 'function') {
+            container.appendChild(audio);
+          }
+        } else {
+          audio = new Audio();
+        }
         audio.autoplay = true;
         audio.playsInline = true;
+        audio.muted = false;
+        audio.volume = 1.0;
         this.audioElements[peerId] = audio;
       }
+
       const stream = (event.streams && event.streams[0])
         ? event.streams[0]
         : (typeof MediaStream !== 'undefined' ? new MediaStream([event.track]) : null);
-      if (stream) {
+      if (stream && audio.srcObject !== stream) {
         audio.srcObject = stream;
       }
-      if (typeof audio.play === 'function') {
-        audio.play().catch(() => {});
+
+      this.tryPlayAudio(peerId, audio);
+      if (event.track) {
+        event.track.onunmute = () => {
+          if (!this.destroyed && this.audioElements[peerId] === audio) {
+            this.tryPlayAudio(peerId, audio);
+          }
+        };
       }
     };
 
@@ -484,6 +791,8 @@ class PelotonAudioEngine {
       if (!pc) return;
       const state = pc.iceConnectionState;
       if (state !== 'connected' && state !== 'completed') {
+        this.peerFailCounts[peerId] = (this.peerFailCounts[peerId] || 0) + 1;
+        this.setPeerStatus(peerId, 'blocked_retrying');
         this.scheduleReconnect(peerId, 500, true);
       }
     }, 15000);
@@ -499,9 +808,36 @@ class PelotonAudioEngine {
 
     if (iceState === 'connected' || iceState === 'completed' || connState === 'connected') {
       this.clearPeerTimers(peerId);
+      this.peerFailCounts[peerId] = 0;
+      this.setPeerStatus(peerId, 'connected');
+
+      if (typeof pc.getStats === 'function') {
+        pc.getStats().then((stats) => {
+          if (this.destroyed || this.peers[peerId] !== pc || this.peerSessions[peerId] !== sessionId) {
+            return;
+          }
+          let selectedPair = null;
+          const candidates = {};
+          stats.forEach((report) => {
+            if (report.type === 'candidate-pair' && (report.selected || report.nominated) && report.state === 'succeeded') {
+              selectedPair = report;
+            } else if (report.type === 'local-candidate' || report.type === 'remote-candidate') {
+              candidates[report.id] = report;
+            }
+          });
+          if (selectedPair) {
+            const localCand = candidates[selectedPair.localCandidateId];
+            const remoteCand = candidates[selectedPair.remoteCandidateId];
+            if ((localCand && localCand.candidateType === 'relay') || (remoteCand && remoteCand.candidateType === 'relay')) {
+              this.setPeerStatus(peerId, 'relay');
+            }
+          }
+        }).catch(() => {});
+      }
+
       const audio = this.audioElements[peerId];
-      if (audio && audio.paused && typeof audio.play === 'function') {
-        audio.play().catch(() => {});
+      if (audio && audio.paused) {
+        this.tryPlayAudio(peerId, audio);
       }
       return;
     }
@@ -511,11 +847,14 @@ class PelotonAudioEngine {
         clearTimeout(this.disconnectGraceTimers[peerId]);
         delete this.disconnectGraceTimers[peerId];
       }
+      this.peerFailCounts[peerId] = (this.peerFailCounts[peerId] || 0) + 1;
+      this.setPeerStatus(peerId, 'blocked_retrying');
       this.scheduleReconnect(peerId, 1500);
       return;
     }
 
     if (iceState === 'disconnected') {
+      this.setPeerStatus(peerId, 'reconnecting');
       // Margen de gracia de 5s para microcortes al cambiar de antena móvil
       if (!this.disconnectGraceTimers[peerId]) {
         this.disconnectGraceTimers[peerId] = setTimeout(() => {
@@ -524,6 +863,8 @@ class PelotonAudioEngine {
             return;
           }
           if (pc.iceConnectionState === 'disconnected' || pc.iceConnectionState === 'failed') {
+            this.peerFailCounts[peerId] = (this.peerFailCounts[peerId] || 0) + 1;
+            this.setPeerStatus(peerId, 'blocked_retrying');
             this.scheduleReconnect(peerId, 500);
           }
         }, 5000);
@@ -617,6 +958,7 @@ class PelotonAudioEngine {
       this.pendingCandidates[peerId] = [];
       this.remoteDescReady[peerId] = false;
       this.peerSessions[peerId] = sessionId;
+      this.setPeerStatus(peerId, (this.peerFailCounts[peerId] || 0) > 0 ? 'blocked_retrying' : 'connecting');
       this.subscribeToSender(peerId);
 
       // Limpiar nodos viejos antes de crear la nueva negociación
@@ -638,7 +980,7 @@ class PelotonAudioEngine {
         return;
       }
 
-      // Optimizar SDP para bajo ancho de banda (Opus 20 kbps + DTX para ahorro con VAD)
+      // Optimizar SDP para bajo ancho de banda (Opus 24 kbps estándar)
       offer.sdp = this.optimizeOpusSdp(offer.sdp);
       await pc.setLocalDescription(offer);
       if (this.destroyed || this.peers[peerId] !== pc || this.peerSessions[peerId] !== sessionId) {
@@ -721,6 +1063,7 @@ class PelotonAudioEngine {
 
       this.peerSessions[senderId] = sessionId;
       this.remoteDescReady[senderId] = false;
+      this.setPeerStatus(senderId, (this.peerFailCounts[senderId] || 0) > 0 ? 'blocked_retrying' : 'connecting');
 
       // Limpiar nodos viejos propios hacia el emisor antes de crear el nuevo PC
       try {
@@ -902,12 +1245,23 @@ class PelotonAudioEngine {
           this.audioElements[peerId].pause();
         }
         this.audioElements[peerId].srcObject = null;
+        if (typeof this.audioElements[peerId].remove === 'function') {
+          this.audioElements[peerId].remove();
+        }
       } catch (e) {}
       delete this.audioElements[peerId];
     }
 
+    this.blockedAudioPeers.delete(peerId);
+    if (this.blockedAudioPeers.size === 0) {
+      this.setAudioBlocked(false);
+    }
+
     if (fullCleanup) {
       delete this.peerSessions[peerId];
+      delete this.peerStatuses[peerId];
+      delete this.peerFailCounts[peerId];
+
       const sub = this.subscribedSenders[peerId];
       if (sub) {
         try {
@@ -961,6 +1315,9 @@ class PelotonAudioEngine {
     allPeerIds.forEach((id) => this.removePeer(id, true));
 
     this.activeRiders.clear();
+    this.blockedAudioPeers.clear();
+    this.setAudioBlocked(false);
+    this._vadCheckFn = null;
 
     if (this.mySigRef && this.mySigChildAddedCb) {
       try {
@@ -969,6 +1326,15 @@ class PelotonAudioEngine {
       this.mySigChildAddedCb = null;
       this.mySigRef = null;
     }
+
+    if (this.vadSourceNode) {
+      try {
+        this.vadSourceNode.disconnect();
+      } catch (e) {}
+      this.vadSourceNode = null;
+    }
+    this.vadFilterIn = null;
+    this.vadAnalyser = null;
 
     if (this.keepAliveOscillator) {
       try {

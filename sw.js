@@ -1,4 +1,4 @@
-const CACHE_NAME = 'peloton-voice-v2';
+const CACHE_NAME = 'peloton-voice-v3';
 const ASSETS = [
   './',
   './index.html',
@@ -30,7 +30,16 @@ self.addEventListener('fetch', (e) => {
   if (e.request.method !== 'GET' || new URL(e.request.url).origin !== self.location.origin) {
     return;
   }
+
   e.respondWith(
-    caches.match(e.request).then((cached) => cached || fetch(e.request))
+    fetch(e.request)
+      .then((networkRes) => {
+        if (networkRes && networkRes.ok) {
+          const copy = networkRes.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(e.request, copy));
+        }
+        return networkRes;
+      })
+      .catch(() => caches.match(e.request))
   );
 });
